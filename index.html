@@ -1276,6 +1276,7 @@ function renderBilancio() {
   html += '<hr class="dashed"><label>Da saldare in tutto</label>';
   if (transactions.length === 0) {
     html += `<div class="empty-msg"><span class="empty-emoji">🎉</span>Tutti i conti sono in pari, compensazioni comprese!</div>`;
+    html += `<button class="btn-secondary" id="shareBilancioBtn">📤 Condividi il bilancio</button>`;
     return html;
   }
 
@@ -1298,6 +1299,8 @@ function renderBilancio() {
     </div>`;
   }
 
+  html += `<button class="btn-secondary" id="shareBilancioBtn">📤 Condividi il bilancio</button>`;
+
   html += `<div class="auth-note" style="text-align:left">
     "Compensa" segna come saldati i debiti collegati in ogni conto: fatelo dopo che
     il pagamento è davvero avvenuto. Le altre persone del conto vedranno la stessa cosa.
@@ -1307,6 +1310,9 @@ function renderBilancio() {
 }
 
 function attachBilancioHandlers() {
+  const shareBil = document.getElementById('shareBilancioBtn');
+  if (shareBil) shareBil.addEventListener('click', () => condividi('Bilancio generale', testoBilancio()));
+
   document.querySelectorAll('[data-compensa]').forEach(el => {
     el.addEventListener('click', () => {
       const [fromKey, toKey] = el.dataset.compensa.split('|');
@@ -1351,6 +1357,103 @@ function getMonthlyTotals() {
     map[k] = (map[k] || 0) + e.amount;
   });
   return Object.entries(map).sort((x,y) => x[0].localeCompare(y[0]));
+}
+
+// ---- Condivisione dei riepiloghi ----
+
+async function condividi(titolo, testo) {
+  if (navigator.share) {
+    try {
+      await navigator.share({ title: titolo, text: testo });
+      return;
+    } catch (e) { if (e.name === 'AbortError') return; }
+  }
+  try {
+    await navigator.clipboard.writeText(testo);
+    showAlertModal('📋 Riepilogo copiato! Incollalo dove preferisci.');
+  } catch (e) {
+    showAlertModal(`Copia manualmente questo riepilogo:<br><br><textarea readonly style="height:160px;font-size:12px">${esc(testo)}</textarea>`);
+  }
+}
+
+// riepilogo della scheda Analisi, nel mese che si sta guardando
+function testoAnalisi() {
+  const a = acc();
+  const monthly = getMonthlyTotals();
+  const keys = monthly.map(m => m[0]);
+  const idx = keys.indexOf(analysisMonth);
+  if (idx < 0) return '';
+  const totale = monthly[idx][1];
+  const prec = idx > 0 ? monthly[idx - 1][1] : null;
+  const spese = a.expenses.filter(e => monthKey(e.date) === analysisMonth);
+
+  const righe = [`${a.icon} ${a.name} — ${monthLabel(analysisMonth)}`, ''];
+  righe.push(`💰 Totale del mese: ${fmt(totale)}`);
+  if (prec !== null && prec > 0) {
+    const diff = ((totale - prec) / prec) * 100;
+    const segno = diff > 0 ? '📈 +' : (diff < 0 ? '📉 −' : '➖ ');
+    righe.push(`${segno}${Math.abs(diff).toFixed(0)}% rispetto a ${monthLabel(keys[idx - 1])}`);
+  }
+  righe.push(`🧾 ${spese.length} spese, in media ${fmt(totale / spese.length)}`);
+
+  if (a.type === 'personale' && a.budget) {
+    const mkOggi = new Date().toISOString().slice(0, 7);
+    if (analysisMonth === mkOggi) {
+      const resta = a.budget - totale;
+      righe.push(resta >= 0
+        ? `🎯 Budget ${fmt(a.budget)}: restano ${fmt(resta)}`
+        : `🎯 Budget ${fmt(a.budget)}: superato di ${fmt(-resta)}`);
+    }
+  }
+
+  const perCat = {};
+  spese.forEach(e => { perCat[e.category] = (perCat[e.category] || 0) + e.amount; });
+  const ordinate = Object.entries(perCat).sort((x, y) => y[1] - x[1]);
+  if (ordinate.length) {
+    righe.push('', 'Per categoria:');
+    ordinate.forEach(([cat, val]) => righe.push(`• ${CAT_ICONS[cat] || '📦'} ${cat}: ${fmt(val)}`));
+  }
+
+  if (a.type !== 'personale' && a.people.length >= 2) {
+    const pagato = {};
+    spese.forEach(e => { if (e.paidBy) pagato[e.paidBy] = (pagato[e.paidBy] || 0) + e.amount; });
+    const elenco = Object.entries(pagato).sort((x, y) => y[1] - x[1]);
+    if (elenco.length) {
+      righe.push('', 'Anticipato da:');
+      elenco.forEach(([p, val]) => righe.push(`• ${p}: ${fmt(val)}`));
+    }
+  }
+
+  righe.push('', '— inviato da Conto Comune');
+  return righe.join('\n');
+}
+
+// riepilogo della vista Bilancio
+function testoBilancio() {
+  const { transactions, perAccount } = calcGlobalBalance();
+  const righe = [`⚖️ Bilancio generale — ${formatDate(new Date().toISOString().slice(0, 10))}`, ''];
+  righe.push('Conti inclusi:');
+  perAccount.forEach(({ account }) => righe.push(`• ${account.icon} ${account.name}`));
+  righe.push('');
+
+  if (transactions.length === 0) {
+    righe.push('🎉 Tutti i conti sono in pari, compensazioni comprese!');
+  } else {
+    righe.push('Da saldare in tutto:');
+    transactions.forEach(t => righe.push(`💳 ${t.from} deve ${fmt(t.amount)} a ${t.to}`));
+    const dettagli = [];
+    transactions.forEach(t => {
+      const d = debitiDaCompensare(perAccount, t.fromKey, t.toKey);
+      if (d.length > 1) d.forEach(r => dettagli.push(`• ${r.account.icon} ${r.account.name}: ${r.from} → ${r.to} ${fmt(r.amount)}`));
+    });
+    if (dettagli.length) {
+      righe.push('', 'Debiti compensati fra loro:');
+      dettagli.forEach(d => righe.push(d));
+    }
+  }
+
+  righe.push('', '— inviato da Conto Comune');
+  return righe.join('\n');
 }
 
 function renderAnalisi() {
@@ -1427,6 +1530,8 @@ function renderAnalisi() {
         <div class="cat-bar-track"><div class="cat-bar-fill" style="width:${pct}%"></div></div>
       </div>`;
     }).join('');
+
+  html += `<button class="btn-secondary" id="shareAnalisiBtn">📤 Condividi il riepilogo del mese</button>`;
 
   return html;
 }
@@ -1590,6 +1695,9 @@ function attachHandlers() {
 
   const ms = document.getElementById('monthSelect');
   if (ms) ms.addEventListener('change', () => { analysisMonth = ms.value; render(); });
+
+  const shareAn = document.getElementById('shareAnalisiBtn');
+  if (shareAn) shareAn.addEventListener('click', () => condividi(`${acc().name} — ${monthLabel(analysisMonth)}`, testoAnalisi()));
 
   const delAccBtn = document.getElementById('deleteAccountBtn');
   if (delAccBtn) delAccBtn.addEventListener('click', showDeleteAccountModal);
