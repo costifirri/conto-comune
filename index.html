@@ -103,6 +103,32 @@
     color: var(--ink-light);
     border: 2px dashed var(--line);
   }
+  .account-pill.bilancio {
+    background: var(--yellow);
+    color: #6b4a00;
+  }
+  .account-pill.bilancio.active {
+    background: #e0a200;
+    color: white;
+    box-shadow: 0 3px 8px rgba(224,162,0,0.4);
+  }
+
+  .bil-detail {
+    background: var(--bg);
+    border-radius: 10px;
+    padding: 8px 12px;
+    margin: -4px 0 12px;
+    font-size: 11.5px;
+    color: var(--ink-light);
+  }
+  .bil-detail-row {
+    display: flex;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 3px 0;
+    font-weight: 600;
+  }
+  .bil-detail-row span:last-child { text-align: right; white-space: nowrap; }
 
   .tabs {
     display: flex;
@@ -664,6 +690,7 @@ let activeTab = 'spese';
 let filters = { person: 'all', category: 'all' };
 let analysisMonth = null;
 let openMonths = null; // mesi espansi nella lista spese (null = solo il più recente)
+let globalView = false; // vista del bilancio fra tutti i conti condivisi
 let loaded = false;
 
 function newAccount(name, type) {
@@ -861,16 +888,15 @@ function monthLabel(key) {
   return `${MONTH_NAMES[parseInt(m,10)-1]} ${y}`;
 }
 
-function calcBalances() {
-  const a = acc();
-  if (a.people.length === 0) return [];
+// quanto ogni persona ha anticipato in più (positivo) o in meno (negativo) in un conto
+function calcNet(a) {
   const net = {};
   const ensure = p => { if (net[p] === undefined) net[p] = 0; };
-  a.people.forEach(ensure);
-  a.expenses.forEach(e => {
+  (a.people || []).forEach(ensure);
+  (a.expenses || []).forEach(e => {
     // la spesa si divide tra i partecipanti scelti (per le vecchie spese: tutti)
     const parts = (e.sharedWith && e.sharedWith.length) ? e.sharedWith : a.people;
-    if (!parts.length) return;
+    if (!parts || !parts.length) return;
     ensure(e.paidBy);
     net[e.paidBy] += e.amount;
     const share = e.amount / parts.length;
@@ -883,7 +909,11 @@ function calcBalances() {
     net[s.from] += s.amount;
     net[s.to] -= s.amount;
   });
+  return net;
+}
 
+// dai saldi ricava il minor numero possibile di pagamenti che azzerano tutto
+function minimizeTransactions(net) {
   const debtors = [];
   const creditors = [];
   Object.entries(net).forEach(([p, v]) => {
@@ -903,6 +933,64 @@ function calcBalances() {
   return transactions;
 }
 
+function calcBalances() {
+  const a = acc();
+  if (a.people.length === 0) return [];
+  return minimizeTransactions(calcNet(a));
+}
+
+// ---- Bilancio tra più conti ----
+
+// stessa persona scritta in modo diverso ("anna", " Anna ") va riconosciuta
+function personKey(name) { return (name || '').trim().toLowerCase(); }
+
+// id dei conti condivisi (i personali e quelli con una sola persona restano fuori)
+function sharedAccounts() {
+  return state.order.filter(id => {
+    const a = state.accounts[id];
+    return a && a.type !== 'personale' && (a.people || []).length >= 2;
+  });
+}
+
+// unisce i saldi di tutti i conti condivisi: i debiti incrociati si annullano
+function calcGlobalBalance() {
+  const net = {};
+  const labels = {};
+  const perAccount = [];
+  sharedAccounts().forEach(id => {
+    const a = state.accounts[id];
+    const n = calcNet(a);
+    perAccount.push({ id, account: a, transactions: minimizeTransactions(n) });
+    Object.entries(n).forEach(([nome, val]) => {
+      const k = personKey(nome);
+      if (!k) return;
+      if (labels[k] === undefined) labels[k] = nome.trim();
+      net[k] = (net[k] || 0) + val;
+    });
+  });
+  const transactions = minimizeTransactions(net).map(t => ({
+    from: labels[t.from] || t.from,
+    to: labels[t.to] || t.to,
+    fromKey: t.from,
+    toKey: t.to,
+    amount: t.amount
+  }));
+  return { transactions, perAccount, labels, net };
+}
+
+// i debiti dei singoli conti che la compensazione tra due persone va a chiudere
+function debitiDaCompensare(perAccount, fromKey, toKey) {
+  const righe = [];
+  perAccount.forEach(({ id, account, transactions }) => {
+    transactions.forEach(t => {
+      const a1 = personKey(t.from), a2 = personKey(t.to);
+      const coinvolge = (a1 === fromKey && a2 === toKey) || (a1 === toKey && a2 === fromKey);
+      if (coinvolge) righe.push({ id, account, from: t.from, to: t.to, amount: t.amount });
+    });
+  });
+  return righe;
+}
+
 
 function render() {
   const app = document.getElementById('app');
@@ -914,6 +1002,15 @@ function render() {
     document.getElementById('appTitle').textContent = '💸 Conto Comune';
     document.getElementById('appSub').textContent = 'le spese condivise, senza pensieri';
     app.innerHTML = `<div class="empty-msg"><span class="empty-emoji">📭</span>Non sei ancora in nessun conto.<br>Apri un link di invito ricevuto dal tuo gruppo, oppure creane uno con "➕ Nuovo" qui sopra.</div>`;
+    return;
+  }
+
+  if (globalView && sharedAccounts().length < 2) globalView = false;
+  if (globalView) {
+    document.getElementById('appTitle').textContent = '⚖️ Bilancio generale';
+    document.getElementById('appSub').textContent = 'tutti i conti insieme, un solo pagamento';
+    app.innerHTML = renderBilancio() + '<div class="status-msg" id="statusMsg"></div>';
+    attachBilancioHandlers();
     return;
   }
 
@@ -944,15 +1041,21 @@ function render() {
 
 function renderAccountsBar() {
   const bar = document.getElementById('accountsBar');
+  // un conto appena aggiunto può non essere ancora arrivato dal server
   let html = state.order.map(id => {
     const a = state.accounts[id];
-    return `<div class="account-pill ${id===state.activeId?'active':''}" data-account="${id}">${a.icon} ${esc(a.name)}</div>`;
+    if (!a) return '';
+    return `<div class="account-pill ${(!globalView && id===state.activeId)?'active':''}" data-account="${id}">${a.icon} ${esc(a.name)}</div>`;
   }).join('');
+  if (sharedAccounts().length >= 2) {
+    html += `<div class="account-pill bilancio ${globalView?'active':''}" data-bilancio="1">⚖️ Bilancio</div>`;
+  }
   html += `<div class="account-pill add" data-newaccount="1">➕ Nuovo</div>`;
   bar.innerHTML = html;
 
   bar.querySelectorAll('[data-account]').forEach(el => {
     el.addEventListener('click', () => {
+      globalView = false;
       state.activeId = el.dataset.account;
       activeTab = 'spese';
       filters = { person: 'all', category: 'all' };
@@ -962,6 +1065,8 @@ function renderAccountsBar() {
       render();
     });
   });
+  const bilEl = bar.querySelector('[data-bilancio]');
+  if (bilEl) bilEl.addEventListener('click', () => { globalView = true; render(); });
   const addEl = bar.querySelector('[data-newaccount]');
   if (addEl) addEl.addEventListener('click', showNewAccountModal);
 }
@@ -1131,10 +1236,10 @@ function renderSaldo() {
     html += '<hr class="dashed"><label>Pagamenti registrati</label>';
     html += paid.slice().sort((x, y) => (y.date || '').localeCompare(x.date || '')).map(s => `
       <div class="expense-row">
-        <div class="expense-icon">🤝</div>
+        <div class="expense-icon">${s.compensazione ? '⚖️' : '🤝'}</div>
         <div class="expense-info">
           <div class="expense-desc">${esc(s.from)} ha pagato ${esc(s.to)}</div>
-          <div class="expense-meta">${s.date ? formatDate(s.date) : ''}</div>
+          <div class="expense-meta">${s.date ? formatDate(s.date) : ''}${s.compensazione ? ' · compensato con gli altri conti' : ''}</div>
         </div>
         <div class="expense-amount">${fmt(s.amount)}</div>
         <button class="expense-del" data-delsettle="${s.id}">✕</button>
@@ -1152,6 +1257,90 @@ function renderSaldo() {
   html += `</div><div class="total-strip"><span>💰 Totale generale</span><span>${fmt(grandTotal)}</span></div>`;
 
   return html;
+}
+
+function renderBilancio() {
+  const { transactions, perAccount } = calcGlobalBalance();
+  const conti = perAccount.map(p => p.account);
+  const righeSingole = perAccount.reduce((s, p) => s + p.transactions.length, 0);
+
+  let html = `<div class="auth-note" style="text-align:left;margin-top:0">
+    Qui i debiti dei tuoi conti condivisi si annullano fra loro: se in un conto devi dei soldi
+    a qualcuno e in un altro è quella persona a doverteli, resta solo la differenza da pagare.
+  </div>`;
+
+  html += '<label>Conti inclusi</label><div class="people-list">';
+  html += conti.map(a => `<div class="person-chip">${a.icon} ${esc(a.name)}</div>`).join('');
+  html += '</div>';
+
+  html += '<hr class="dashed"><label>Da saldare in tutto</label>';
+  if (transactions.length === 0) {
+    html += `<div class="empty-msg"><span class="empty-emoji">🎉</span>Tutti i conti sono in pari, compensazioni comprese!</div>`;
+    return html;
+  }
+
+  html += transactions.map(t => {
+    const righe = debitiDaCompensare(perAccount, t.fromKey, t.toKey);
+    const dettaglio = righe.map(r =>
+      `<div class="bil-detail-row"><span>${r.account.icon} ${esc(r.account.name)}</span><span>${esc(r.from)} → ${esc(r.to)} · ${fmt(r.amount)}</span></div>`
+    ).join('');
+    return `<div class="balance-card bilancio-card">
+      <div class="balance-text">💳 ${esc(t.from)} deve <b>${fmt(t.amount)}</b> a ${esc(t.to)}</div>
+      <button class="settle-btn" data-compensa="${t.fromKey}|${t.toKey}">🤝 Compensa</button>
+    </div>
+    ${righe.length > 1 ? `<div class="bil-detail">${dettaglio}</div>` : ''}`;
+  }).join('');
+
+  if (righeSingole > transactions.length) {
+    html += `<div class="total-strip" style="background:var(--accent2-soft);font-size:13px">
+      <span>✨ Pagamenti risparmiati</span>
+      <span>${righeSingole} → ${transactions.length}</span>
+    </div>`;
+  }
+
+  html += `<div class="auth-note" style="text-align:left">
+    "Compensa" segna come saldati i debiti collegati in ogni conto: fatelo dopo che
+    il pagamento è davvero avvenuto. Le altre persone del conto vedranno la stessa cosa.
+  </div>`;
+
+  return html;
+}
+
+function attachBilancioHandlers() {
+  document.querySelectorAll('[data-compensa]').forEach(el => {
+    el.addEventListener('click', () => {
+      const [fromKey, toKey] = el.dataset.compensa.split('|');
+      const { transactions, perAccount } = calcGlobalBalance();
+      const t = transactions.find(x => x.fromKey === fromKey && x.toKey === toKey);
+      if (!t) { render(); return; }
+      const righe = debitiDaCompensare(perAccount, fromKey, toKey);
+      const elenco = righe.map(r =>
+        `<div class="bil-detail-row"><span>${r.account.icon} ${esc(r.account.name)}</span><span>${esc(r.from)} → ${esc(r.to)} · ${fmt(r.amount)}</span></div>`
+      ).join('');
+      showConfirmModal(
+        '🤝 Compensare i conti?',
+        `<b>${esc(t.from)}</b> paga <b>${fmt(t.amount)}</b> a <b>${esc(t.to)}</b>.<br>
+         Verranno segnati come saldati questi debiti:
+         <div class="bil-detail" style="margin-top:8px">${elenco}</div>`,
+        'Conferma',
+        async () => {
+          const oggi = new Date().toISOString().slice(0, 10);
+          righe.forEach(r => {
+            const target = state.accounts[r.id];
+            if (!target) return;
+            if (!target.settlements) target.settlements = [];
+            target.settlements.push({
+              id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
+              from: r.from, to: r.to, amount: r.amount, date: oggi,
+              compensazione: true
+            });
+          });
+          render();
+          await saveData(document.getElementById('statusMsg'));
+        }
+      );
+    });
+  });
 }
 
 function getMonthlyTotals() {
@@ -1537,6 +1726,7 @@ function showNewAccountModal() {
     state.activeId = newAcc.id;
     activeTab = 'spese';
     filters = { person: 'all', category: 'all' };
+    globalView = false;
     overlay.remove();
     render();
     await saveData();

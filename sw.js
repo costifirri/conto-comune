@@ -1,4 +1,4 @@
-const CACHE_NAME = 'conto-comune-v8';
+const CACHE_NAME = 'conto-comune-v9';
 const ASSETS = [
   './',
   './index.html',
